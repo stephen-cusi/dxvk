@@ -70,7 +70,7 @@ namespace dxvk::bit {
   }
 
   inline uint32_t tzcnt(uint32_t n) {
-    #if defined(_MSC_VER) && !defined(__clang__)
+    #if defined(DXVK_ARCH_X86) && defined(_MSC_VER) && !defined(__clang__)
     if(n == 0)
       return 32;
     return _tzcnt_u32(n);

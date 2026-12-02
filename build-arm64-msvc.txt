@@ -1,0 +1,18 @@
+# Native Windows ARM64, using MSVC and the Windows SDK.
+# Use an ARM64 MSVC developer shell with cl, lib, Meson, Ninja, and glslang on PATH.
+# Initialize the pinned submodules before configuring the D3D9 build:
+#   git submodule update --init --recursive
+#   meson setup build-woa --cross-file build-arm64-msvc.txt --buildtype=release -Ddebug=true -Denable_d3d8=false -Denable_d3d10=false -Denable_d3d11=false -Denable_dxgi=false
+#   meson compile -C build-woa
+# The DLL and PDB are in build-woa/src/d3d9.
+
+[binaries]
+c = 'cl'
+cpp = 'cl'
+ar = 'lib'
+
+[host_machine]
+system = 'windows'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
