@@ -1,0 +1,50 @@
+name: Sync Upstream DXVK
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream-dxvk
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream doitsujin/dxvk
+        run: |
+          git remote add upstream https://github.com/doitsujin/dxvk.git
+          git fetch upstream master --tags
+
+      - name: Sync master with upstream/master
+        run: |
+          git checkout master
+          git merge --no-edit upstream/master
+          git push origin master
+          git push origin --tags
+
+      - name: Sync woa-v3.2 with upstream/master
+        run: |
+          git fetch origin woa-v3.2
+          git checkout -B woa-v3.2 origin/woa-v3.2
+          if ! git merge --no-edit upstream/master; then
+            git merge --abort || true
+            echo "::error::Merge conflict while syncing upstream/master into woa-v3.2. Manual resolution required."
+            exit 1
+          fi
+          git push origin woa-v3.2
