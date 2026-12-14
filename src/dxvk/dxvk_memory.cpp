@@ -11,24 +11,37 @@
 
 namespace dxvk {
 
-  void DxvkMemoryChunk::addAllocation(DxvkResourceAllocation* allocation) {
-    allocation->m_nextInChunk = allocationList;
-
-    if (allocationList)
-      allocationList->m_prevInChunk = allocation;
-
-    allocationList = allocation;
+  DxvkResourceAllocationList::iterator& DxvkResourceAllocationList::iterator::operator ++ () {
+    m_entry = m_entry->m_nextInChunk;
+    return *this;
   }
 
 
-  void DxvkMemoryChunk::removeAllocation(DxvkResourceAllocation* allocation) {
+  DxvkResourceAllocationList::iterator DxvkResourceAllocationList::iterator::operator ++ (int) {
+    iterator retval = *this;
+    m_entry = m_entry->m_nextInChunk;
+    return retval;
+  }
+
+
+  void DxvkResourceAllocationList::add(DxvkResourceAllocation* allocation) {
+    allocation->m_nextInChunk = m_head;
+
+    if (m_head)
+      m_head->m_prevInChunk = allocation;
+
+    m_head = allocation;
+  }
+
+
+  void DxvkResourceAllocationList::remove(DxvkResourceAllocation* allocation) {
     if (allocation->m_nextInChunk)
       allocation->m_nextInChunk->m_prevInChunk = allocation->m_prevInChunk;
 
     if (allocation->m_prevInChunk)
       allocation->m_prevInChunk->m_nextInChunk = allocation->m_nextInChunk;
-    else if (allocationList == allocation)
-      allocationList = allocation->m_nextInChunk;
+    else if (m_head == allocation)
+      m_head = allocation->m_nextInChunk;
 
     allocation->m_prevInChunk = nullptr;
     allocation->m_nextInChunk = nullptr;
@@ -856,6 +869,9 @@ namespace dxvk {
     const DxvkAllocationInfo&               allocationInfo) {
     std::lock_guard<dxvk::mutex> lock(m_mutex);
 
+    Rc<DxvkResourceAllocation> allocation;
+    bool isFallback = false;
+
     // If we're allocating device-local memory, only consider memory types from
     // the first reported heap. This way, we avoid falling back to HVV on systems
     // without resizeable BAR by accident.
@@ -881,8 +897,10 @@ namespace dxvk {
       // very large. We will decide what to do if this fails.
       int64_t address = selectedPool.alloc(size, requirements.alignment);
 
-      if (likely(address >= 0))
-        return createAllocation(type, selectedPool, address, size, allocationInfo);
+      if (likely(address >= 0)) {
+        allocation = createAllocation(type, selectedPool, address, size, allocationInfo);
+        break;
+      }
 
       // If we're not allowed to allocate additional device memory, move on.
       // Also do not try to revive any chunks marked for defragmentation since
@@ -895,8 +913,10 @@ namespace dxvk {
       if (selectedPool.pageAllocator.reviveChunks()) {
         address = selectedPool.alloc(size, requirements.alignment);
 
-        if (address >= 0)
-          return createAllocation(type, selectedPool, address, size, allocationInfo);
+        if (address >= 0) {
+          allocation = createAllocation(type, selectedPool, address, size, allocationInfo);
+          break;
+        }
       }
 
       // If the allocation is very large, use a dedicated allocation instead
@@ -929,27 +949,39 @@ namespace dxvk {
       if (size * minResourcesPerChunk > maxChunkSize) {
         DxvkDeviceMemory memory = allocateDeviceMemory(type, requirements.size, nullptr);
 
-        if (!memory.memory)
-          continue;
+        if (memory.memory) {
+          mapDeviceMemory(memory, allocationInfo.properties);
+          allocation = createAllocation(type, memory, allocationInfo);
+          break;
+        }
+      } else {
+        // Try to allocate a new chunk that is large enough to hold
+        // multiple resources of the type we're tying to allocate.
+        VkDeviceSize desiredSize = selectedPool.nextChunkSize;
 
-        mapDeviceMemory(memory, allocationInfo.properties);
-        return createAllocation(type, memory, allocationInfo);
+        while (desiredSize < size * minResourcesPerChunk)
+          desiredSize *= 2u;
+
+        if (allocateChunkInPool(type, selectedPool, allocationInfo.properties, size, desiredSize)) {
+          address = selectedPool.alloc(size, requirements.alignment);
+          allocation = createAllocation(type, selectedPool, address, size, allocationInfo);
+          break;
+        }
       }
 
-      // Try to allocate a new chunk that is large enough to hold
-      // multiple resources of the type we're tying to allocate.
-      VkDeviceSize desiredSize = selectedPool.nextChunkSize;
+      /* Only probe another memory type as a fallback. This is e.g. relevant
+       * on Intel where we have two deice-local memory types for different
+       * kinds of resources and one is compressed. */
+      if (allocationInfo.mode.test(DxvkAllocationMode::NoFallback))
+        break;
 
-      while (desiredSize < size * minResourcesPerChunk)
-        desiredSize *= 2u;
-
-      if (allocateChunkInPool(type, selectedPool, allocationInfo.properties, size, desiredSize)) {
-        address = selectedPool.alloc(size, requirements.alignment);
-        return createAllocation(type, selectedPool, address, size, allocationInfo);
-      }
+      isFallback = true;
     }
 
-    return nullptr;
+    if (allocation && isFallback)
+      allocation->m_flags.set(DxvkAllocationFlag::Fallback);
+
+    return allocation;
   }
 
 
@@ -959,19 +991,29 @@ namespace dxvk {
     const void*                             next) {
     std::lock_guard<dxvk::mutex> lock(m_mutex);
 
-    DxvkDeviceMemory memory = { };
+    Rc<DxvkResourceAllocation> allocation;
+    bool isFallback = false;
 
     for (auto typeIndex : bit::BitMask(requirements.memoryTypeBits & getMemoryTypeMask(allocationInfo.properties))) {
       auto& type = m_memTypes[typeIndex];
-      memory = allocateDeviceMemory(type, requirements.size, next);
+      DxvkDeviceMemory memory = allocateDeviceMemory(type, requirements.size, next);
 
       if (likely(memory.memory != VK_NULL_HANDLE)) {
         mapDeviceMemory(memory, allocationInfo.properties);
-        return createAllocation(type, memory, allocationInfo);
+        allocation = createAllocation(type, memory, allocationInfo);
+        break;
       }
+
+      if (allocationInfo.mode.test(DxvkAllocationMode::NoFallback))
+        break;
+
+      isFallback = true;
     }
 
-    return nullptr;
+    if (allocation && isFallback)
+      allocation->m_flags.set(DxvkAllocationFlag::Fallback);
+
+    return allocation;
   }
 
 
@@ -1025,14 +1067,16 @@ namespace dxvk {
             return allocation;
 
           if (!allocation && (allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-          && !allocationInfo.mode.test(DxvkAllocationMode::NoFallback)) {
+           && !allocationInfo.mode.test(DxvkAllocationMode::NoFallback)) {
             DxvkAllocationInfo fallbackInfo = allocationInfo;
             fallbackInfo.properties &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 
             allocation = allocateMemory(memoryRequirements, fallbackInfo);
 
-            if (likely(allocation && allocation->m_buffer))
+            if (likely(allocation && allocation->m_buffer)) {
+              allocation->m_flags.set(DxvkAllocationFlag::Fallback);
               return allocation;
+            }
           }
 
           // If we can't get an allocation for a global buffer, there's no
@@ -1084,7 +1128,7 @@ namespace dxvk {
         requirements.memoryRequirements.memoryTypeBits &= ~getMemoryTypeMask(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 
       // When allocating memory for a descriptor heap, use a dedicated allocation. We
-      // ca expect these to be long-lived and mapped, and potentially use a dedicated
+      // can expect these to be long-lived and mapped, and potentially use a dedicated
       // memory type that may have unexpected size restrictions. Also make sure not
       // to ever relocate these buffers since they require a stable GPU address.
       if (createInfo.usage & (DescriptorBufferUsage | DescriptorHeapUsage)) {
@@ -1107,6 +1151,7 @@ namespace dxvk {
         fallbackInfo.properties &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 
         allocation = allocateMemory(requirements.memoryRequirements, fallbackInfo);
+        allocation->m_flags.set(DxvkAllocationFlag::Fallback);
       }
 
       if (!allocation && allocationInfo.mode.isClear()) {
@@ -1171,6 +1216,8 @@ namespace dxvk {
         "\n  samples: ", createInfo.samples));
     }
 
+    bool isFallback = false;
+
     // Check memory requirements, including whether or not we need a dedicated allocation
     VkMemoryDedicatedRequirements dedicatedRequirements = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
 
@@ -1181,7 +1228,7 @@ namespace dxvk {
     vk->vkGetImageMemoryRequirements2(vk->device(), &requirementInfo, &requirements);
 
     // For shared resources, we always require a dedicated allocation
-    if (next) {
+    if (nextChainIsSharedResource(next)) {
       dedicatedRequirements.requiresDedicatedAllocation = VK_TRUE;
       dedicatedRequirements.prefersDedicatedAllocation = VK_TRUE;
     }
@@ -1216,9 +1263,13 @@ namespace dxvk {
           allocation = allocateDedicatedMemory(requirements.memoryRequirements,
             fallbackInfo, &dedicatedInfo);
         }
+
+        if (!allocation)
+          isFallback = true;
       }
 
-      if (!allocation && !dedicatedRequirements.requiresDedicatedAllocation) {
+      if (!allocation && !dedicatedRequirements.requiresDedicatedAllocation
+       && (!allocationInfo.mode.test(DxvkAllocationMode::NoSuballocation) || !isFallback)) {
         // Pad alignment as necessary to not overlap tiled and linear memory.
         if (createInfo.tiling == VK_IMAGE_TILING_OPTIMAL) {
           requirements.memoryRequirements.alignment = std::max(
@@ -1235,6 +1286,7 @@ namespace dxvk {
           fallbackInfo.properties &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 
           allocation = allocateMemory(requirements.memoryRequirements, fallbackInfo);
+          isFallback = true;
         }
       }
     } else {
@@ -1282,6 +1334,9 @@ namespace dxvk {
     // Set up allocation object and bind memory
     allocation->m_flags.set(DxvkAllocationFlag::OwnsImage);
     allocation->m_image = image;
+
+    if (isFallback)
+      allocation->m_flags.set(DxvkAllocationFlag::Fallback);
 
     if (allocation->m_memory) {
       vr = vk->vkBindImageMemory(vk->device(), image, allocation->m_memory,
@@ -1395,7 +1450,9 @@ namespace dxvk {
     freeEmptyChunksForType(type, size, high_resolution_clock::now());
 
     // If we're exceeding vram budget on a dedicated GPU, fall back to system memory.
-    if (!next && type.heap->enforceBudget && (getMemoryStats(type.heap->index).memoryAllocated + size > type.heap->memoryBudget))
+    bool resourceIsShared = nextChainIsSharedResource(next);
+
+    if (!resourceIsShared && type.heap->enforceBudget && (getMemoryStats(type.heap->index).memoryAllocated + size > type.heap->memoryBudget))
       return DxvkDeviceMemory();
 
     VkMemoryAllocateInfo memoryInfo = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, next };
@@ -1620,7 +1677,7 @@ namespace dxvk {
     }
 
     if (&pool == &type.devicePool)
-      chunk.addAllocation(allocation);
+      chunk.allocations.add(allocation);
 
     return allocation;
   }
@@ -1651,8 +1708,12 @@ namespace dxvk {
     if (memory.buffer)
       allocation->m_flags.set(DxvkAllocationFlag::OwnsBuffer);
 
-    if (!(allocationInfo.properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && allocationInfo.resourceCookie)
+    if (!(allocationInfo.properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && allocationInfo.resourceCookie) {
       allocation->m_flags.set(DxvkAllocationFlag::CanMove);
+
+      if (allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+        type.dedicatedAllocations.add(allocation);
+    }
 
     allocation->m_resourceCookie = allocationInfo.resourceCookie;
     allocation->m_memory = memory.memory;
@@ -1703,6 +1764,7 @@ namespace dxvk {
         if (unlikely(allocation->m_flags.test(DxvkAllocationFlag::OwnsMemory))) {
           // We free the actual allocation later, just update stats here.
           allocation->m_type->stats.memoryAllocated -= allocation->m_size;
+          allocation->m_type->dedicatedAllocations.remove(allocation);
         } else {
           DxvkMemoryPool& pool = allocation->m_mapPtr
             ? allocation->m_type->mappedPool
@@ -1710,7 +1772,7 @@ namespace dxvk {
 
           if (!allocation->m_mapPtr) {
             uint32_t chunkIndex = allocation->m_address >> DxvkPageAllocator::ChunkAddressBits;
-            pool.chunks[chunkIndex].removeAllocation(allocation);
+            pool.chunks[chunkIndex].allocations.remove(allocation);
           }
 
           if (unlikely(pool.free(allocation->m_address, allocation->m_size))) {
@@ -2386,11 +2448,10 @@ namespace dxvk {
 
 
   void DxvkMemoryAllocator::requestMakeResident(
-          DxvkPagedResource*          resource) {
+          DxvkPagedResource*          resource,
+          DxvkAllocationModes         mode) {
     std::lock_guard lock(m_resourceMutex);
-
-    m_relocations.addResource(resource, nullptr,
-      DxvkAllocationMode::NoFallback, true);
+    m_relocations.addResource(resource, nullptr, mode, true);
   }
 
 
@@ -2635,7 +2696,7 @@ namespace dxvk {
     // Iterate over the chunk's allocation list and look up resources
     std::unique_lock lock(m_resourceMutex);
 
-    for (auto a = pool.chunks[chunkIndex].allocationList; a; a = a->m_nextInChunk) {
+    for (auto a : pool.chunks[chunkIndex].allocations) {
       // If we can't find the resource by its cookie, it has probably
       // already been destroyed. This is fine since the allocation will
       // likely get freed soon anyway.
@@ -2769,7 +2830,7 @@ namespace dxvk {
           DxvkMemoryType&       type) {
     auto& pool = type.devicePool;
 
-    // Doing this on integrated graphics would be harmful, so don't'
+    // Doing this on integrated graphics would be harmful, so don't
     if (pool.chunks.empty() || !type.heap->enforceBudget)
       return;
 
@@ -2790,29 +2851,32 @@ namespace dxvk {
 
     // Check the old previous chunk to evict unused resources right
     // away, and then advance to the next available chunk if possible
-    std::array<uint32_t, 2u> chunkIndices = { pool.nextEvictChunk, ~0u };
+    small_vector<uint32_t, 2u> chunkIndices;
+    chunkIndices.push_back(pool.nextEvictChunk);
 
     pool.nextEvictChunk += 1u;
-    pool.nextEvictChunk %= pool.chunks.size();
+    pool.nextEvictChunk %= (pool.chunks.size() + 1u);
 
-    if (chunkIndices[0u] != pool.nextEvictChunk)
-      chunkIndices[1u] = pool.nextEvictChunk;
+    chunkIndices.push_back(pool.nextEvictChunk);
 
     std::optional<uint32_t> evictedChunk;
 
     for (auto chunkIndex : chunkIndices) {
-      if (chunkIndex >= pool.chunks.size())
-        continue;
-
       std::unique_lock lock(m_resourceMutex);
-      auto& chunk = pool.chunks[chunkIndex];
+
+      bool isDedicatedAllocationList = chunkIndex >= pool.chunks.size();
+
+      const auto& allocationList = isDedicatedAllocationList
+        ? type.dedicatedAllocations
+        : pool.chunks[chunkIndex].allocations;
 
       // Scan resources and mark everything for eviction. If a demoted
       // resource hasn't been reactivated, evict it to system memory.
       VkDeviceSize memoryEvicted = 0u;
 
-      for (auto a = chunk.allocationList; a; a = a->m_nextInChunk) {
-        if (!a->flags().test(DxvkAllocationFlag::CanMove))
+      for (auto a : allocationList) {
+        if (!a->flags().test(DxvkAllocationFlag::CanMove)
+         || a->getMemoryInfo().size > pool.maxChunkSize)
           continue;
 
         // Look up resource by its cookie
@@ -2831,9 +2895,12 @@ namespace dxvk {
           if (m_relocations.addResource(std::move(resource), a, DxvkAllocationMode::NoDeviceMemory, true))
             memoryEvicted += a->getMemoryInfo().size;
         }
+
+        if (isDedicatedAllocationList && memoryEvicted >= pool.maxChunkSize)
+          break;
       }
 
-      if (memoryEvicted && !evictedChunk)
+      if (memoryEvicted && !evictedChunk && !isDedicatedAllocationList)
         evictedChunk = std::make_optional(chunkIndex);
     }
 
@@ -2922,6 +2989,23 @@ namespace dxvk {
     } else {
       return option == Tristate::True;
     }
+  }
+
+
+  bool DxvkMemoryAllocator::nextChainIsSharedResource(const void* next) {
+    VkBaseInStructure structure = {};
+    structure.pNext = reinterpret_cast<const VkBaseInStructure*>(next);
+
+    while (structure.pNext) {
+      std::memcpy(&structure, structure.pNext, sizeof(structure));
+
+      if (structure.sType != VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO
+       && structure.sType != VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO
+       && structure.sType != VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT)
+        return true;
+    }
+
+    return false;
   }
 
 }
